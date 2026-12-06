@@ -74,6 +74,7 @@ class OneShot:
         rng_q: float = 1.0,
         pos_max: float = 1.0,
         warm_obs: int = 8,
+        trail: float = 0.0,
         universe: Sequence[str] = ("ETH", "SOL", "RAY"),
     ):
         self.asset = asset
@@ -93,6 +94,7 @@ class OneShot:
         self.rng_q = rng_q
         self.pos_max = pos_max
         self.warm_obs = warm_obs
+        self.trail = trail
         self.universe = list(universe)
         self.ranges: list[float] = []
         # state
@@ -104,6 +106,7 @@ class OneShot:
         self.target = asset
         self.entry_step = -1
         self.fill_mark = 0.0
+        self.peak_mark = 0.0
         self.held = 0
         self.seen_step = -1
 
@@ -145,13 +148,24 @@ class OneShot:
             # a line for this asset at this step means the buy filled at its open
             self.phase = "holding"
             self.fill_mark = float(cd.o)
+            self.peak_mark = float(cd.o)
             self.held = 0
 
         if self.phase == "holding":
             self.held += 1
             r = c / self.fill_mark - 1.0
+            self.peak_mark = max(self.peak_mark, c)
             if self.exit_mode == "next":
                 out = True
+            elif self.exit_mode == "ratchet":
+                # Keep the position only while it is above water and still making
+                # highs, so the drawdown stays near the entry fee's floor; bail at
+                # the first close that is under the fill or off the running high.
+                out = (
+                    c <= self.fill_mark
+                    or c < self.peak_mark * (1.0 - self.trail)
+                    or room <= 2
+                )
             elif self.exit_mode == "target":
                 out = r >= self.tp or room <= 2
             else:
@@ -549,6 +563,9 @@ def cmd_dist() -> None:
         "tp=100bp stop=50bp hold<=48": dict(
             asset="ETH", exit_mode="patient", tp=0.0100, stop=0.0050, max_hold=48
         ),
+        "ratchet, trail 0": dict(asset="ETH", exit_mode="ratchet", trail=0.0),
+        "ratchet, trail 20bp": dict(asset="ETH", exit_mode="ratchet", trail=0.0020),
+        "ratchet, trail 50bp": dict(asset="ETH", exit_mode="ratchet", trail=0.0050),
     }
     head = "%-28s %8s %8s %8s %8s %8s | %s" % (
         "policy", "p05", "p25", "med", "p75", "mean",

@@ -81,6 +81,7 @@ are read as medians and low percentiles, never as a single practice number.
 | hold the buy to a +62 bp target, no stop | 0.98114 | 0.99425 | 0.99818 | 0.95879 | 0.99259 |
 | +62 bp target, −40 bp stop, hold ≤ 12 | 0.99653 | 0.99735 | 0.99753 | 0.99434 | 0.99707 |
 | +100 bp target, −50 bp stop, hold ≤ 48 | 0.99600 | 0.99689 | 0.99717 | 0.99359 | 0.99660 |
+| ratchet: hold only while above water and making highs | 0.99706 | 0.99735 | 0.99756 | 0.99550 | 0.99733 |
 
 **The patient exit is a drift bet in disguise.** Waiting for the position to
 recover has a median of 0.99923 across rotations of the practice window — better
@@ -93,6 +94,16 @@ above is quoted against a drift-free pool.
 **Stops do not rescue it.** A stop bounds the loss but caps nothing on the way
 up, and the median falls below the unstopped round trip in every regime. The
 asymmetry in `F x (1 - D)` cannot be hedged away by exit rules.
+
+**Nor does holding only the winners.** The ratchet looks like it should beat the
+formula: keep the position only while it is above the fill and still making
+highs, so the drawdown never leaves the entry fee's floor, and let the upside
+run. It does lift the chance of finishing above 1 BTC from 0.6% to 3.3%, and it
+still loses — mean 0.99733, median 0.99724 against 0.99760 and 0.99760. The
+reason is the peak in the denominator: as soon as equity passes 1 BTC the peak
+follows it up, so the one bar the trailing exit gives back at the end is a
+drawdown measured from that *new* peak rather than from 1. There is no exposure
+the formula lets you have for free.
 
 **Bigger orders scale the damage linearly.** `pct=100` instead of `pct=20`
 multiplies both the fee and the exposure by five: practice median 0.98847 against
