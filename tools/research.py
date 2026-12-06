@@ -32,6 +32,7 @@ from sim import (  # noqa: E402
     Candle,
     Engine,
     load_window,
+    run_inproc,
     score_of,
     shape_table,
     synth_window,
@@ -72,6 +73,7 @@ class OneShot:
         pick: str = "fixed",
         rng_q: float = 1.0,
         pos_max: float = 1.0,
+        warm_obs: int = 8,
         universe: Sequence[str] = ("ETH", "SOL", "RAY"),
     ):
         self.asset = asset
@@ -90,6 +92,7 @@ class OneShot:
         self.pick = pick
         self.rng_q = rng_q
         self.pos_max = pos_max
+        self.warm_obs = warm_obs
         self.universe = list(universe)
         self.ranges: list[float] = []
         # state
@@ -204,10 +207,15 @@ class OneShot:
                 else:
                     ok = (bar[0] - bar[2]) / span <= self.pos_max
             if ok and self.vol_q < 1.0:
-                if len(self.vols) < 8:
+                # Collect warm_obs volatility readings first, freeze them as the
+                # reference distribution, then take the first bar that comes in
+                # under its vol_q quantile. Frozen, so the threshold cannot drift
+                # with whatever the window does later.
+                if len(self.vols) < self.warm_obs:
                     ok = False
                 else:
-                    cut = sorted(self.vols)[int(self.vol_q * (len(self.vols) - 1))]
+                    ref = sorted(self.vols[: self.warm_obs])
+                    cut = ref[int(self.vol_q * (self.warm_obs - 1))]
                     ok = v <= cut
             if ok and self.want_sign:
                 lr = self._last_r(self.target)
@@ -280,11 +288,19 @@ def walk_window(
     nu: float = 0.0,
     gap_sd: float = 0.00024,
     drift: float = 0.0,
+    vol_ar: float = 0.0,
+    vol_sd: float = 0.0,
 ) -> list[list[Candle]]:
     """A window whose closes are an AR(1) walk, with the open just after the close.
 
     `nu` > 0 draws Student-t shocks (fat tails) rescaled to `sd`; gap_sd is the
     measured spread of open(t+1)/close(t), the only slippage a fill really sees.
+
+    `vol_ar`/`vol_sd` turn on stochastic volatility: log volatility follows its
+    own AR(1), shared by the three pairs. Without it every bar is equally risky
+    and a rule that waits for a quiet bar cannot be told from one that does not,
+    which is how a constant-volatility pool hides the one effect in this data
+    big enough to matter.
     """
     out: list[list[Candle]] = []
     price = {a: 1_000_000_000.0 for a in universe}
@@ -292,19 +308,23 @@ def walk_window(
     scale = sd
     if nu > 2:
         scale = sd / math.sqrt(nu / (nu - 2.0))
+    log_vol = 0.0
     for k in range(n):
         shock = rng.gauss(0.0, 1.0)  # one common factor, assets move together
+        if vol_sd > 0.0:
+            log_vol = vol_ar * log_vol + vol_sd * rng.gauss(0.0, 1.0)
+        bar_scale = scale * math.exp(log_vol - 0.5 * vol_sd * vol_sd)
         step: list[Candle] = []
         for a in universe:
             z = 0.7 * shock + 0.714 * rng.gauss(0.0, 1.0)
             if nu > 2:
                 z /= math.sqrt(rng.gammavariate(nu / 2.0, 2.0 / nu))
-            r = drift + rho * prev_r[a] + scale * z
+            r = drift + rho * prev_r[a] + bar_scale * z
             prev_r[a] = r
             p = price[a]
             o = max(1, int(p * (1.0 + rng.gauss(0.0, gap_sd))))
             c = max(1, int(p * (1.0 + r)))
-            span = abs(c - o) + int(p * sd * 0.6)
+            span = abs(c - o) + int(p * bar_scale * 0.6)
             step.append(
                 Candle(a, k * STEP_MS, o, max(o, c) + span, max(1, min(o, c) - span), c, 0)
             )
@@ -418,6 +438,25 @@ VARIANTS: dict[str, dict] = {
 }
 
 
+def rotate(steps, off: int):
+    """The window started from step `off`, with the closes renumbered.
+
+    Renumbering matters: the engine requires each step's close to be one 15-minute
+    stride after the last, so rotating the candles without rewriting t builds a
+    window whose t runs backwards at the seam -- which the real harness would
+    refuse, and which flatters or punishes a bot for no honest reason.
+    """
+    rolled = list(steps[off:]) + list(steps[:off])
+    t0 = steps[0][0].t if steps and steps[0] else 0
+    out: list[list[Candle]] = []
+    for k, step in enumerate(rolled):
+        out.append(
+            [Candle(cd.asset, t0 + k * STEP_MS, cd.o, cd.h, cd.l, cd.c, cd.v)
+             for cd in step]
+        )
+    return out
+
+
 def window_pool(universe, steps, n_each: int = 180):
     """Windows every variant is judged on, grouped by how they were made.
 
@@ -440,7 +479,7 @@ def window_pool(universe, steps, n_each: int = 180):
     for _ in range(n_each):
         pool.append(("bear", walk_window(universe, rng, n=288, rho=-0.10, drift=-0.0003)))
     for off in range(0, len(steps) - 144, 4):
-        pool.append(("real", list(steps[off:]) + list(steps[:off])))
+        pool.append(("real", rotate(steps, off)))
     return pool
 
 
@@ -604,9 +643,321 @@ def cmd_tune() -> None:
         print("%-30s %s" % (name, " ".join(cells)))
 
 
+def _series(steps, universe):
+    """Per asset, the list of (close, high, low) by step, and the open-to-open returns."""
+    out: dict[str, list[tuple[float, float, float, float]]] = {a: [] for a in universe}
+    for step in steps:
+        for cd in step:
+            out[cd.asset].append((float(cd.c), float(cd.h), float(cd.l), float(cd.o)))
+    return out
+
+
+def cmd_predict() -> None:
+    """Do the two kept levers do what they claim, measured on the bars themselves?
+
+    The score simulation drowns a 1e-4 effect in a 1e-3 spread. These two tests
+    look straight at the quantity each lever is supposed to move -- the size of
+    the next bar's move, and its sign -- where every bar of the window counts as
+    a sample instead of one bar per window.
+    """
+    universe, steps = load_window()
+    ser = _series(steps, universe)
+    n = min(len(v) for v in ser.values())
+
+    # A decision taken on bar k buys at open(k+1) and sells at open(k+2), so the
+    # return it earns is open(k+2)/open(k+1) - 1. Anything measured against
+    # open(k+1)/open(k) is the bar being conditioned on, not a forecast of it.
+    def earned(a: str, k: int) -> float:
+        return ser[a][k + 2][3] / ser[a][k + 1][3] - 1.0
+
+    print("== lever 1: does the volatility ranking pick the quieter pair? ==")
+    print("   mean |return the trade earns|, open(k+2)/open(k+1), by how the pair is chosen")
+    for mode in ("cc", "range"):
+        for vn in (8, 16, 24, 32, 48):
+            picked: list[float] = []
+            fixed: dict[str, list[float]] = {a: [] for a in universe}
+            hits = 0
+            for k in range(vn + 1, n - 2):
+                est = {}
+                for a in universe:
+                    w = ser[a][k - vn: k + 1]
+                    if mode == "range":
+                        est[a] = statistics.fmean((x[1] - x[2]) / x[0] for x in w[1:])
+                    else:
+                        est[a] = (
+                            sum((w[i][0] / w[i - 1][0] - 1.0) ** 2 for i in range(1, len(w)))
+                            / vn
+                        ) ** 0.5
+                nxt = {a: abs(earned(a, k)) for a in universe}
+                best = min(sorted(universe), key=lambda a: est[a])
+                picked.append(nxt[best])
+                for a in universe:
+                    fixed[a].append(nxt[a])
+                if best == min(sorted(universe), key=lambda a: nxt[a]):
+                    hits += 1
+            truth = statistics.fmean(
+                [min(fixed[a][i] for a in universe) for i in range(len(picked))]
+            )
+            print(
+                "   %-5s n=%-3d picked=%.5f  %s  oracle=%.5f  right %d%%"
+                % (
+                    mode, vn, statistics.fmean(picked),
+                    "  ".join("%s=%.5f" % (a, statistics.fmean(fixed[a])) for a in universe),
+                    truth, round(100 * hits / max(1, len(picked))),
+                )
+            )
+
+    print("\n== lever 1b: default to ETH, switch only on clear evidence? ==")
+    print("   ETH is structurally the calmest of the three; a switch needs to beat that")
+    vn = 16
+    for factor in (1.0, 0.90, 0.80, 0.70, 0.60, 0.50, 0.0):
+        got, switched = [], 0
+        for k in range(vn + 1, n - 2):
+            est = {}
+            for a in universe:
+                w = ser[a][k - vn: k + 1]
+                est[a] = (
+                    sum((w[i][0] / w[i - 1][0] - 1.0) ** 2 for i in range(1, len(w))) / vn
+                ) ** 0.5
+            best = "ETH"
+            if factor > 0.0:
+                for a in sorted(universe):
+                    if a != "ETH" and est[a] < factor * est["ETH"] and est[a] < est[best]:
+                        best = a
+            if best != "ETH":
+                switched += 1
+            got.append(abs(earned(best, k)))
+        label = "never switch" if factor == 0.0 else "switch below %.2fx ETH" % factor
+        print("   %-24s mean|earned|=%.5f  switched %d%% of bars"
+              % (label, statistics.fmean(got), round(100 * switched / len(got))))
+
+    print("\n== lever 1c: does low trailing volatility pick a quieter bar, in ETH? ==")
+    for vn in (4, 8, 16, 32):
+        rows: list[tuple[float, float]] = []
+        for k in range(vn + 1, n - 2):
+            w = ser["ETH"][k - vn: k + 1]
+            v = (
+                sum((w[i][0] / w[i - 1][0] - 1.0) ** 2 for i in range(1, len(w))) / vn
+            ) ** 0.5
+            rows.append((v, abs(earned("ETH", k))))
+        rows.sort()
+        qn = max(1, len(rows) // 4)
+        lo = statistics.fmean([x[1] for x in rows[:qn]])
+        hi = statistics.fmean([x[1] for x in rows[-qn:]])
+        allm = statistics.fmean([x[1] for x in rows])
+        print("   n=%-3d quietest quartile=%.5f  all=%.5f  noisiest quartile=%.5f  ratio=%.2f"
+              % (vn, lo, allm, hi, lo / hi if hi else 0.0))
+
+    print("\n== lever 2: does a dip bar predict a positive move afterwards? ==")
+    print("   the return the trade earns, in basis points, by what the entry bar looked like")
+    for a in universe:
+        rows = ser[a]
+        groups: dict[str, list[float]] = {}
+        for k in range(1, len(rows) - 2):
+            c, h, l, _o = rows[k]
+            nxt = earned(a, k) * 10_000
+            down = c < rows[k - 1][0]
+            low = h > l and (c - l) * 2 <= (h - l)
+            groups.setdefault("all", []).append(nxt)
+            groups.setdefault("down bar" if down else "up bar", []).append(nxt)
+            if down and low:
+                groups.setdefault("down AND low in bar", []).append(nxt)
+            if (not down) and not low:
+                groups.setdefault("up AND high in bar", []).append(nxt)
+        print("   %s" % a)
+        for label in ("all", "down bar", "up bar", "down AND low in bar", "up AND high in bar"):
+            g = groups.get(label, [])
+            if len(g) < 5:
+                continue
+            m = statistics.fmean(g)
+            se = statistics.pstdev(g) / len(g) ** 0.5
+            print("     %-22s n=%-4d mean=%+6.2f bp  se=%4.2f  t=%+5.2f"
+                  % (label, len(g), m, se, m / se if se else 0.0))
+    pooled: dict[str, list[float]] = {}
+    for a in universe:
+        rows = ser[a]
+        for k in range(1, len(rows) - 2):
+            c, h, l, _o = rows[k]
+            nxt = earned(a, k) * 10_000
+            down = c < rows[k - 1][0]
+            low = h > l and (c - l) * 2 <= (h - l)
+            pooled.setdefault("all", []).append(nxt)
+            if down and low:
+                pooled.setdefault("down AND low in bar", []).append(nxt)
+    print("   pooled over the three pairs")
+    for label, g in pooled.items():
+        m = statistics.fmean(g)
+        se = statistics.pstdev(g) / len(g) ** 0.5
+        print("     %-22s n=%-4d mean=%+6.2f bp  se=%4.2f  t=%+5.2f"
+              % (label, len(g), m, se, m / se if se else 0.0))
+
+
+def calibrate_vol(steps, universe, vn: int = 8) -> tuple[float, float]:
+    """Log of trailing volatility, as an AR(1): its persistence and shock size."""
+    ser = _series(steps, universe)
+    lv: list[float] = []
+    rows = ser["ETH"]
+    for k in range(vn + 1, len(rows)):
+        w = rows[k - vn: k + 1]
+        v = (
+            sum((w[i][0] / w[i - 1][0] - 1.0) ** 2 for i in range(1, len(w))) / vn
+        ) ** 0.5
+        lv.append(math.log(max(v, 1e-9)))
+    m = statistics.fmean(lv)
+    lv = [x - m for x in lv]
+    num = sum(lv[i - 1] * lv[i] for i in range(1, len(lv)))
+    den = sum(x * x for x in lv[:-1])
+    ar = num / den if den else 0.0
+    resid = [lv[i] - ar * lv[i - 1] for i in range(1, len(lv))]
+    return ar, statistics.pstdev(resid)
+
+
+def cmd_volfilter() -> None:
+    """Is waiting for a quiet bar worth it, judged where volatility actually clusters?
+
+    The earlier sweeps buried this: two thirds of that pool was constant-volatility
+    walks, where no entry-timing rule can possibly help and the filter only adds
+    selection noise. Here the pool is windows that cluster -- the real window, long
+    block resamples, and stochastic-volatility walks calibrated to the real one --
+    with a constant-volatility pool kept as the control.
+    """
+    universe, steps = load_window()
+    ar, sh = calibrate_vol(steps, universe)
+    print("calibration: log trailing volatility is AR(1) with phi=%.3f, shock sd=%.3f"
+          % (ar, sh))
+    print("             stationary sd of log volatility = %.3f"
+          % (sh / math.sqrt(max(1e-9, 1.0 - ar * ar))))
+
+    rng = random.Random(4242)
+    pool: list[tuple[str, list[list[Candle]]]] = []
+    for _ in range(240):
+        pool.append(("sv", walk_window(universe, rng, n=288, rho=-0.10,
+                                       vol_ar=ar, vol_sd=sh)))
+    for _ in range(240):
+        pool.append(("sv-t4", walk_window(universe, rng, n=288, rho=-0.10, nu=4.0,
+                                          vol_ar=ar, vol_sd=sh)))
+    for _ in range(240):
+        pool.append(("const-vol", walk_window(universe, rng, n=288, rho=-0.10)))
+    for _ in range(240):
+        pool.append(("block48", synth_window(universe, steps, rng, 48, 288, demean=True)))
+    for off in range(0, len(steps) - 96, 2):
+        pool.append(("real", rotate(steps, off)))
+    kinds = ["sv", "sv-t4", "const-vol", "block48", "real"]
+
+    cands: dict[str, dict] = {
+        "ETH, enter at step 18": dict(asset="ETH", warmup=18),
+        "ETH, q25 of 48 readings": dict(
+            asset="ETH", vol_n=8, warmup=10, warm_obs=48, vol_q=0.25, deadline=200
+        ),
+        "ETH, q15 of 48 readings": dict(
+            asset="ETH", vol_n=8, warmup=10, warm_obs=48, vol_q=0.15, deadline=200
+        ),
+        "ETH, q35 of 48 readings": dict(
+            asset="ETH", vol_n=8, warmup=10, warm_obs=48, vol_q=0.35, deadline=200
+        ),
+        "ETH, q25 of 24 readings": dict(
+            asset="ETH", vol_n=8, warmup=10, warm_obs=24, vol_q=0.25, deadline=200
+        ),
+        "ETH, q25 of 96 readings": dict(
+            asset="ETH", vol_n=8, warmup=10, warm_obs=96, vol_q=0.25, deadline=240
+        ),
+        "ETH, q25 n=16 of 48": dict(
+            asset="ETH", vol_n=16, warmup=18, warm_obs=48, vol_q=0.25, deadline=200
+        ),
+    }
+    res: dict[str, list[tuple[str, float]]] = {}
+    ent: dict[str, list[int]] = {}
+    for name, kw in cands.items():
+        got = [(kind, play(universe, win, **kw)) for kind, win in pool]
+        res[name] = [(kind, sc["score"] / PBTC) for kind, sc in got]
+        ent[name] = [sc["entry_step"] for _k, sc in got]
+    base = [v for _k, v in res["ETH, enter at step 18"]]
+    print("\n%-26s %9s %9s %9s %9s %9s %8s  %s"
+          % ("policy", "p05", "p25", "median", "mean", "d_mean", "sd", "entry med/max"))
+    for name in sorted(res, key=lambda k: -statistics.fmean([v for _x, v in res[k]])):
+        rows = [v for _k, v in res[name]]
+        d = statistics.fmean([rows[i] - base[i] for i in range(len(rows))])
+        print("%-26s %9.6f %9.6f %9.6f %9.6f %+9.6f %8.6f  %d/%d"
+              % (name, q(rows, 0.05), q(rows, 0.25), q(rows, 0.50),
+                 statistics.fmean(rows), d, statistics.pstdev(rows),
+                 q([float(x) for x in ent[name]], 0.50), max(ent[name])))
+    print("\nd_mean by window kind")
+    print("%-26s %s" % ("policy", " ".join("%10s" % k for k in kinds)))
+    for name in res:
+        if name == "ETH, enter at step 18":
+            continue
+        cells = []
+        for kind in kinds:
+            idx = [i for i, (k, _) in enumerate(res[name]) if k == kind]
+            rows = [v for _k, v in res[name]]
+            cells.append("%+10.6f" % statistics.fmean([rows[i] - base[i] for i in idx]))
+        print("%-26s %s" % (name, " ".join(cells)))
+
+
+def cmd_ship() -> None:
+    """The distribution of the shipped main.py itself, over every window family.
+
+    Everything above compares research stand-ins; this runs the actual deliverable
+    through sim.py's exact-integer Engine, which the kit's own grader has been
+    checked against to the pBTC. A no-trade window is reported as score 0, since
+    an entry with no filled trade ranks below every entry that traded.
+    """
+    universe, steps = load_window()
+    ar, sh = calibrate_vol(steps, universe)
+    rng = random.Random(90210)
+    pool: list[tuple[str, list[list[Candle]]]] = []
+    for _ in range(200):
+        pool.append(("sv", walk_window(universe, rng, n=288, rho=-0.10,
+                                       vol_ar=ar, vol_sd=sh)))
+    for _ in range(200):
+        pool.append(("sv-t4", walk_window(universe, rng, n=288, rho=-0.10, nu=4.0,
+                                          vol_ar=ar, vol_sd=sh)))
+    for _ in range(200):
+        pool.append(("sv-bull", walk_window(universe, rng, n=288, rho=-0.10,
+                                            drift=0.0003, vol_ar=ar, vol_sd=sh)))
+    for _ in range(200):
+        pool.append(("sv-bear", walk_window(universe, rng, n=288, rho=-0.10,
+                                            drift=-0.0003, vol_ar=ar, vol_sd=sh)))
+    for _ in range(200):
+        pool.append(("block48", synth_window(universe, steps, rng, 48, 288, demean=True)))
+    for _ in range(200):
+        pool.append(("block12", synth_window(universe, steps, rng, 12, 288, demean=True)))
+    for off in range(0, len(steps), 2):
+        pool.append(("real-rot", rotate(steps, off)))
+
+    rows: dict[str, list[float]] = {}
+    notrade = 0
+    for kind, win in pool:
+        _eng, sc = run_inproc(universe, win)
+        v = sc["score"] / PBTC if sc["trades"] >= 1 else 0.0
+        if sc["trades"] < 1:
+            notrade += 1
+        rows.setdefault(kind, []).append(v)
+        rows.setdefault("ALL", []).append(v)
+    print("shipped main.py over %d windows, %d with no filled trade"
+          % (len(pool), notrade))
+    print("%-10s %6s %9s %9s %9s %9s %9s %9s"
+          % ("family", "n", "min", "p05", "p10", "median", "mean", "p90"))
+    for kind in list(rows):
+        if kind == "ALL":
+            continue
+        r = rows[kind]
+        print("%-10s %6d %9.6f %9.6f %9.6f %9.6f %9.6f %9.6f"
+              % (kind, len(r), min(r), q(r, 0.05), q(r, 0.10), q(r, 0.50),
+                 statistics.fmean(r), q(r, 0.90)))
+    r = rows["ALL"]
+    print("%-10s %6d %9.6f %9.6f %9.6f %9.6f %9.6f %9.6f"
+          % ("ALL", len(r), min(r), q(r, 0.05), q(r, 0.10), q(r, 0.50),
+             statistics.fmean(r), q(r, 0.90)))
+    print("sd=%.6f" % statistics.pstdev(r))
+
+
 if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "sweep"
     {
+        "predict": cmd_predict,
+        "volfilter": cmd_volfilter,
+        "ship": cmd_ship,
         "sweep": cmd_sweep,
         "exits": cmd_exits,
         "walk": cmd_walk,

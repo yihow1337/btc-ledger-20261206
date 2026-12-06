@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""BTC Ledger entry: one minimal round trip in the quietest pair, then flat.
+"""BTC Ledger entry: one minimal round trip on a quiet bar, then flat.
 
 The protocol (agent-fun/btc-ledger/v1): one BTC-quoted 15-minute candle per line
 on stdin, exactly one decision per line on stdout, until end of input.
@@ -15,9 +15,12 @@ about twenty times too small to pay the toll. The rules do require at least one
 filled trade of the bot's own, though, so the whole problem is to buy that trade
 as cheaply as possible: the smallest order the rules allow (20% of holdings),
 held for the shortest time the rules allow (one bar: a buy fills at the next
-open, and the sell decided on the fill bar fills at the one after), in the pair
-whose realised volatility over the opening hours was lowest. Everything after
-that is a hold. See STRATEGY.md for the measurements.
+open, and the sell decided on the fill bar fills at the one after), in ETH, the
+calmest of the three pairs, on a bar whose recent volatility is in the quietest
+quarter of what the window has shown -- volatility clusters, so a quiet bar is
+about 30% less exposure for nothing. Everything after that is a hold, and the
+waiting itself is free: equity is exactly 1 BTC, with no drawdown, until the
+first fill. See STRATEGY.md for the measurements.
 
 Deterministic by construction: no randomness, no clock, no floating point in any
 branch, and the decision for a line depends only on the lines before it.
@@ -47,11 +50,19 @@ SELL = '{"action":"sell","pct":100}'   # 100% always clears the whole position
 # --------------------------------------------------------------------------- #
 
 ENTRY_PCT = 20           # the smallest order the rules accept
-VOL_RETURNS = 16         # returns the volatility ranking reads (4 hours)
-ENTRY_STEP = 18          # earliest entry: 6% into a 288-step window, room to spare
-DEADLINE_STEP = 48       # buy here whatever the dip filter says, so one trade is sure
+PREFERRED = "ETH"        # structurally the calmest of the three against BTC
+VOL_RETURNS = 8          # returns in one volatility reading (2 hours)
+FIRST_STEP = 8           # the first step a reading can be taken at
+MIN_READINGS = 12        # readings needed before the quiet-bar test can pass
+READINGS_CAP = 192       # readings kept; the window is 288 steps
+QUIET_PCT = 25           # strict end of the test: the quietest quarter of bars
+RELAX_FROM = 32          # the test starts widening here
+DEADLINE_STEP = 160      # by here it admits any bar, so one trade is certain
+MAX_ATTEMPTS = 2         # written-off buys before giving up on a pair
+MAX_STEP_JUMP = 32       # most steps one line's close may advance the count
+LINES_PER_STEP = 4       # the backstop clock: a step sends at most 3 lines
 MIN_RETURNS = 4          # rank on fewer returns rather than miss the trade
-RET_SCALE = 10 ** 9      # a return as an integer, so the ranking never uses floats
+RET_SCALE = 10 ** 9      # a return as an integer, so nothing here needs a float
 
 
 def after_fee(x: int) -> int:
@@ -139,31 +150,63 @@ class Ledger:
 
 
 class Strategy:
-    """Wait, buy the quietest pair once, sell it on its next line, then hold."""
+    """Wait for a quiet bar, buy once, sell on the next line, then hold."""
 
     def __init__(self) -> None:
         self.book = Ledger()
-        self.t0: int | None = None
-        self.step = -1
+        self.last_t: int | None = None
+        self.step = 0
+        self.lines = 0
         self.closes: dict[str, list[int]] = {}
+        self.readings: list[int] = []
         self.target: str | None = None
-        self.phase = "wait"        # wait -> ordered -> holding -> done
+        self.phase = "wait"        # wait -> ordered -> holding -> exiting -> done
         self.attempts = 0
+        # a list, never a set: iterating a set of strings is ordered by a hash
+        # that is randomised per process, and the two graded runs must agree
+        self.avoid: list[str] = []
+        # the step each asset was last quoted at, and the one before that: a pair
+        # quoted at two steps running is the best evidence available that it will
+        # be quoted at the next one, which is where an order has to fill
+        self.seen: dict[str, int] = {}
+        self.seen_before: dict[str, int] = {}
 
     # -- housekeeping -------------------------------------------------------- #
 
     def _step_of(self, t: int) -> int:
-        if self.t0 is None:
-            self.t0 = t
-            return 0
-        k = (t - self.t0) // STEP_MS
-        return k if k >= 0 else 0
+        """A step index that only ever moves forward.
 
-    def _vol_rank(self, asset: str) -> int | None:
-        """Sum of squared returns over the recent window, as an exact integer.
+        It is taken from the gap between this line's close and the last one's, so
+        a step whose candles are all missing still advances it -- the deadline is
+        counted in steps, and a quiet stretch of missing data must not stop the
+        clock. But it only ever moves forward, and by at most MAX_STEP_JUMP at a
+        time, so a t that repeats, runs backwards, sits off the 15-minute grid or
+        is simply nonsense cannot unwind or run away with the count.
 
-        Lower is quieter. Integer throughout so two runs of the program can never
-        disagree about which pair is quietest.
+        A second, independent clock runs underneath it: the lines seen, divided
+        by LINES_PER_STEP. A step sends at most one line per asset and there are
+        three, so that can only ever under-count -- but it cannot be stopped by
+        anything in the data. Since the deadline is what guarantees a filled
+        trade, and an entry with no filled trade ranks below every entry that
+        traded, that guarantee should not rest on the closes being well formed.
+        """
+        self.lines += 1
+        last = self.last_t
+        self.last_t = t
+        if last is None:
+            k = 0
+        elif t == last:
+            k = self.step
+        else:
+            gap = (t - last) // STEP_MS if t > last else 0
+            k = self.step + min(MAX_STEP_JUMP, gap if gap >= 1 else 1)
+        return max(k, self.step, self.lines // LINES_PER_STEP)
+
+    def _vol(self, asset: str) -> int | None:
+        """Mean squared return over the recent window, as an exact integer.
+
+        Lower is quieter. Integer throughout, so no floating-point comparison
+        decides anything and two runs can never disagree.
         """
         hist = self.closes.get(asset)
         if hist is None or len(hist) < MIN_RETURNS + 1:
@@ -178,35 +221,81 @@ class Strategy:
             total += r * r
         return total // (len(window) - 1)
 
-    def _quietest(self) -> str | None:
+    def _choose(self, step: int) -> str | None:
+        """Which pair to trade: ETH if the window quotes it, else the quietest.
+
+        Fixed rather than ranked, and deliberately so. Ranking the three pairs on
+        trailing volatility and taking the lowest sounds better but measures
+        worse: on the practice bars it realises a mean absolute move of 0.229%
+        against 0.212% for simply always taking ETH, because an eight- or
+        sixteen-bar estimate is noisy enough to switch into RAY, which moves 65%
+        more. ETH is the largest and most liquid of the three, so its being the
+        calmest against BTC is a standing fact rather than something read off
+        three days of data.
+
+        A pair whose buys keep being written off lands in `avoid`; after that,
+        and only then, a candidate must also have been quoted at the previous
+        step, which is the one piece of evidence available that it will still be
+        quoted at the next one -- where the order has to fill.
+        """
+        want_recent = bool(self.avoid)
+        order = [PREFERRED] + [a for a in sorted(self.closes) if a != PREFERRED]
         best: str | None = None
         best_v: int | None = None
-        for asset in sorted(self.closes):
-            v = self._vol_rank(asset)
+        for asset in order:
+            if asset not in self.closes or asset in self.avoid:
+                continue
+            if want_recent and self.seen_before.get(asset) != step - 1:
+                continue
+            if asset == PREFERRED:
+                return asset
+            v = self._vol(asset)
             if v is None:
                 continue
-            if best_v is None or v < best_v or (v == best_v and asset < best):
+            if best_v is None or v < best_v:
                 best, best_v = asset, v
-        if best is None and self.closes:
-            best = sorted(self.closes)[0]
-        return best
+        if best is not None:
+            return best
+        for asset in order:
+            if asset in self.closes and asset not in self.avoid:
+                return asset
+        return sorted(self.closes)[0] if self.closes else None
 
-    def _is_dip(self, asset: str, high: int | None, low: int | None, close: int) -> bool:
-        """Is this bar a local dip: down on the step, and closing low inside its range?
+    def _is_quiet(self, asset: str, step: int) -> bool:
+        """Is this bar's trailing volatility in the lowest quarter of what was seen?
 
-        Both halves say the same thing two ways, and the fill lands within 0.024%
-        of the close just read, so a dip bar is a cheap entry if the pairs mean
-        revert at all over one step -- which the practice window's lag-1
-        autocorrelation (-0.13 on ETH, -0.16 on SOL) says they weakly do. It is
-        a free option: waiting costs nothing, equity sits at exactly 1 BTC until
-        the first fill, so if the effect is absent the bot has lost nothing.
+        The whole spread of the score is one bar's move on a fifth of the book,
+        and volatility clusters hard: log trailing volatility on this data is an
+        AR(1) with phi = 0.95, and ETH bars in the quietest quartile go on to
+        move 0.146% on average against 0.212% for all bars and 0.392% for the
+        noisiest quartile. So waiting for a calm bar cuts the exposure actually
+        taken by about 30%.
+
+        Waiting for one is free: equity is exactly 1 BTC until the first fill, so
+        a bar passed over costs neither fee nor drawdown. But waiting for ever is
+        not free at all -- an entry with no filled trade ranks below every entry
+        that traded -- and the bot is told nothing about how long the window is.
+        So the bar is not a fixed threshold but one that relaxes: strict at
+        QUIET_PCT of the readings taken so far, widening with each step until by
+        DEADLINE_STEP it admits any bar at all. That makes the trade certain
+        without the program having to know the window's length, and it degrades
+        gracefully on a window far shorter than the 288 steps the rules promise.
         """
-        hist = self.closes.get(asset)
-        if hist is None or len(hist) < 2 or close >= hist[-2]:
+        v = self._vol(asset)
+        if v is None:
             return False
-        if high is None or low is None or high <= low:
+        self.readings.append(v)
+        if len(self.readings) > READINGS_CAP:
+            del self.readings[0]
+        m = len(self.readings)
+        if m < MIN_READINGS:
             return False
-        return (close - low) * 2 <= high - low
+        # The quantile index, in integers: QUIET_PCT of the readings at or before
+        # RELAX_FROM, rising to all of them at DEADLINE_STEP.
+        span = DEADLINE_STEP - RELAX_FROM
+        done = max(0, min(span, step - RELAX_FROM))
+        pct = QUIET_PCT * (span - done) + 100 * done
+        return v <= sorted(self.readings)[(m - 1) * pct // (100 * span)]
 
     # -- the decision -------------------------------------------------------- #
 
@@ -233,8 +322,7 @@ class Strategy:
             return HOLD
 
         step = self._step_of(int(t))
-        if step > self.step:
-            self.step = step
+        self.step = step
         book = self.book
         book.settle(asset, step, open_price)
         book.latest[asset] = close_price
@@ -243,20 +331,32 @@ class Strategy:
         if len(self.closes[asset]) > VOL_RETURNS + 2:
             del self.closes[asset][0]
 
+        if self.seen.get(asset) != step:
+            self.seen_before[asset] = self.seen.get(asset, -1)
+            self.seen[asset] = step
+
         if self.phase == "done":
             return HOLD
 
-        if self.phase == "ordered":
-            if book.position(asset) > 0 and asset == self.target:
-                # the buy filled at this step's open; close it at the next one
-                self.phase = "holding"
-            elif book.last_reject == "no_candle" and self.target == asset:
-                # the pair went missing at the fill step: try again, and after a
-                # couple of misses take whichever pair the window is still quoting
+        # An outstanding order has either filled or been written off by now, and
+        # the mirror of the grader's books says which. This is checked on every
+        # line, not only on the target pair's, because a pair that has gone
+        # missing is exactly the case where its line will not arrive.
+        if self.phase in ("ordered", "exiting") and book.order is None:
+            held = book.position(self.target) if self.target else 0
+            if self.phase == "ordered":
+                self.phase = "holding" if held > 0 else "wait"
+            else:
+                self.phase = "done" if held <= 0 else "holding"
+            if self.phase == "wait":
                 book.last_reject = None
-                self.phase = "wait"
                 self.attempts += 1
-                if self.attempts >= 2:
+                if self.attempts >= MAX_ATTEMPTS:
+                    # give up on this pair, if there is another one to give up for
+                    if self.target and len(self.avoid) + 1 < len(self.closes):
+                        self.avoid.append(self.target)
+                        self.readings = []
+                    self.attempts = 0
                     self.target = None
 
         if self.phase == "holding":
@@ -271,24 +371,16 @@ class Strategy:
             return out
 
         if self.phase == "exiting":
-            if asset != self.target:
-                return HOLD
-            if book.position(asset) <= 0:
-                self.phase = "done"
-                return HOLD
-            out = book.place_sell(asset, step)   # the sell was written off: retry
-            return out if out is not None else HOLD
+            return HOLD          # the sell is outstanding; nothing to decide
 
-        if self.phase != "wait" or step < ENTRY_STEP:
+        if self.phase != "wait" or step < FIRST_STEP:
             return HOLD
 
-        if self.target is None:
-            self.target = self._quietest() if self.attempts < 2 else asset
+        if self.target is None or (not self.readings and self.target != asset):
+            self.target = self._choose(step)
         if self.target != asset:
             return HOLD
-        if step < DEADLINE_STEP and not self._is_dip(
-            asset, _price(line.get("high")), _price(line.get("low")), close_price
-        ):
+        if not self._is_quiet(asset, step):
             return HOLD
         out = book.place_buy(asset, step, ENTRY_PCT)
         if out is None:

@@ -143,6 +143,41 @@ def test_missing_candles() -> None:
         gapped.append([] if 20 <= k < 80 else list(step))
     eng, sc = run_inproc(universe, gapped)
     check(sc["trades"] >= 1, "no lines at all for steps 20-79 -> %d trade(s)" % sc["trades"])
+    # only one pair is ever quoted at two steps running, so only it can fill
+    alt = []
+    for k, step in enumerate(steps):
+        keep = []
+        for cd in step:
+            if cd.asset == "ETH" and k % 2:
+                continue
+            if cd.asset == "SOL" and not k % 2:
+                continue
+            keep.append(cd)
+        alt.append(keep)
+    eng, sc = run_inproc(universe, alt)
+    check(sc["trades"] >= 1, "only RAY quoted at consecutive steps -> %d trade(s)"
+          % sc["trades"])
+
+
+def test_odd_times() -> None:
+    print("2b. odd candle closes")
+    universe, steps = load_window()
+    cases: dict[str, object] = {
+        "every t the same": lambda k, t: steps[0][0].t,
+        "t running backwards": lambda k, t: steps[0][0].t - k * 900_000,
+        "t off the 15-minute grid": lambda k, t: steps[0][0].t + k * 900_001,
+        "t in 1-hour strides": lambda k, t: steps[0][0].t + k * 3_600_000,
+        "t frozen after step 40": lambda k, t: t if k < 40 else steps[40][0].t,
+    }
+    for label, remap in cases.items():
+        rebuilt = []
+        for k, step in enumerate(steps):
+            rebuilt.append([
+                Candle(cd.asset, int(remap(k, cd.t)), cd.o, cd.h, cd.l, cd.c, cd.v)
+                for cd in step
+            ])
+        eng, sc = run_inproc(universe, rebuilt)
+        check(sc["trades"] >= 1, "%s -> %d trade(s)" % (label, sc["trades"]))
 
 
 def test_short_windows() -> None:
@@ -192,6 +227,7 @@ def main() -> int:
     for fn in (
         test_odd_lines,
         test_missing_candles,
+        test_odd_times,
         test_short_windows,
         test_one_asset,
         test_determinism_and_clock,
